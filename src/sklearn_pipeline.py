@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+The deliverable pipeline: a single fitted-on-train-only scikit-learn Pipeline.
+
+The proposal promised "a reproducible sklearn Pipeline". This is it, and it is
+the artifact the team should extend. It differs from the hand-rolled
+experiment code in src/run_experiments.py in one important way: *every*
+preprocessing step -- imputation, scaling and encoding -- lives inside the
+pipeline object, so it is impossible to accidentally fit a transformer on the
+test set. Calling `pipe.fit(train)` then `pipe.predict(test)` is leak-free by
+construction.
+
+Structure:
+
+    Pipeline
+    |- ColumnTransformer
+    |   |- numeric      -> SimpleImputer(median) -> StandardScaler
+    |   |- categorical  -> SimpleImputer(most_frequent)
+    |   |                  -> OneHotEncoder(handle_unknown='ignore')
+    |   '- genres/tags  -> MultiHotEncoder (multi-label binariser)
+    '- estimator (GradientBoostingRegressor or GradientBoostingClassifier)
+
+Writes models/pipeline_rq1.joblib, models/pipeline_rq2.joblib and
+reports/pipeline_report.md.
+
+Run: python3 src/sklearn_pipeline.py
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import (GradientBoostingClassifier,
+                              GradientBoostingRegressor)
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (average_precision_score, f1_score,
+                             precision_score, r2_score, recall_score,
+                             roc_auc_score)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+import dataset as D  # noqa: E402
+from pipeline_parts import MultiHotEncoder  # noqa: E402
+
+MODELS = ROOT / "models"
+REPORTS = ROOT / "reports"
+TRAIN_CUTOFF = 2020
+SEED = 3544
+
+NUMERIC = ["episodes", "duration_min", "season_year", "start_month",
+           "n_genres", "n_tags", "n_studios", "synopsis_len", "minutes_total"]
+CATEGORICAL = ["format", "source", "season", "country", "main_studio"]
+MULTILABEL = ["genres_pipe", "tags_pipe"]
+FEATURES = NUMERIC + CATEGORICAL + MULTILABEL
+# Columns that must never reach the model. `log_popularity` is the RQ1 target
+# and is post-release; `acclaimed` is the RQ2 target. They are dropped
+# explicitly rather than relying on ColumnTransformer(remainder="drop"), so
+# that adding a column to the frame cannot silently introduce leakage.
+FORBIDDEN = ["log_popularity", "acclaimed", "popularity", "favourites"]
+
+
+def build_frame(rows: list[dict]) -> pd.DataFrame:
+    df = pd.DataFrame([{
+        "episodes": r["episodes"],
+        "duration_min": r["duration_min"],
+        "season_year": r["season_year"],
+        "start_month": r["start_month"],
+        "n_genres": r["n_genres"],
+        "n_tags": r["n_tags"],
+        "n_studios": r["n_studios"],
+        "synopsis_len": r["synopsis_len"],
+        "minutes_total": r["minutes_total"],
+        "format": r["format"],
+        "source": r["source"],
+        "season": r["season"],
+        "country": r["country"],
+        "main_studio": r["main_studio"],
+        "genres_pipe": "|".join(r["genres"]),
+        "tags_pipe": "|".join(r["tags"]),
+        "log_popularity": r["log_popularity"],
+        "acclaimed": r["acclaimed"],
+    } for r in rows])
+    return df
+
+
+def make_preprocessor(extra_numeric=()) -> ColumnTransformer:
+    numeric = Pipeline([
+        ("impute", SimpleImputer(strategy="median")),
+        ("scale", StandardScaler()),
+    ])
+    categorical = Pipeline([
+        ("impute", SimpleImputer(strategy="most_frequent")),
+        # handle_unknown='ignore' is what makes the pipeline safe on unseen
+        # categories at inference time -- without it, predict() raises on any
+        # studio or source that did not appear in training.
+        ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+    ])
+    multilabel = MultiHotEncoder(min_count=20)
+    return ColumnTransformer([
+        ("num", numeric, NUMERIC + list(extra_numeric)),
+        ("cat", categorical, CATEGORICAL),
+        ("mlb", multilabel, MULTILABEL),
+    ], remainder="drop", verbose_feature_names_out=False)
+
+
+def main() -> None:
+    MODELS.mkdir(exist_ok=True)
+    REPORTS.mkdir(exist_ok=True)
+
+    rows = D.load_raw()
+    rows, _ = D.clean(rows)
+    train = [r for r in rows if r["season_year"] < TRAIN_CUTOFF]
+    test = [r for r in rows if r["season_year"] >= TRAIN_CUTOFF]
+    df_tr, df_te = build_frame(train), build_frame(test)
+    # explicit leakage guard
+    leaked = [c for c in FEATURES if c in FORBIDDEN]
+    assert not leaked, f"feature list contains forbidden columns: {leaked}"
+    X_tr, X_te = df_tr[FEATURES], df_te[FEATURES]
+
+    L: list[str] = []
+    a = L.append
+    a("# Reproducible Pipeline Report\n")
+    a("Generated by `src/sklearn_pipeline.py`. Artifacts: "
+        "`models/pipeline_rq1.joblib`, `models/pipeline_rq2.joblib`.\n")
+    a(f"- Train: **{len(df_tr):,}** titles (< {TRAIN_CUTOFF})")
+    a(f"- Test: **{len(df_te):,}** titles (>= {TRAIN_CUTOFF})")
+    a(f"- Input columns: {len(NUMERIC)} numeric, {len(CATEGORICAL)} "
+      f"categorical, {len(MULTILABEL)} multi-label\n")
+
+    # ------------------------------------------------------------ RQ1
+    a("## RQ1 — regression on `log1p(popularity)`\n")
+    y_tr = df_tr["log_popularity"].to_numpy()
+    y_te = df_te["log_popularity"].to_numpy()
+    pipe1 = Pipeline([
+        ("prep", make_preprocessor()),
+        ("model", GradientBoostingRegressor(
+            n_estimators=250, learning_rate=0.05, max_depth=4,
+            random_state=SEED)),
+    ])
+    pipe1.fit(X_tr, y_tr)
+    pred = pipe1.predict(X_te)
+    r2 = r2_score(y_te, pred)
+    n_feat = len(pipe1.named_steps["prep"].get_feature_names_out())
+    a(f"- Expanded feature count after encoding: **{n_feat:,}**")
+    a(f"- **Test R² = {r2:.4f}**")
+    a(f"- Baselines on the same test set: train-mean R² = "
+      f"{r2_score(y_te, np.full(len(y_te), y_tr.mean())):.4f}")
+    a("")
+    import joblib
+    joblib.dump(pipe1, MODELS / "pipeline_rq1.joblib")
+
+    # leakage-by-construction demonstration
+    a("### Why the pipeline is leak-free by construction\n")
+    a("Every imputer, scaler and encoder is a *step inside* the pipeline. "
+      "`pipe.fit(df_tr, y_tr)` fits them on the training rows only; "
+      "`pipe.predict(df_te)` reuses those frozen statistics. There is no code "
+      "path in which a transformer sees the test set, because the test frame "
+      "is never passed to `fit`.\n")
+
+    # unseen-category robustness
+    a("### Robustness to unseen categories\n")
+    df_future = X_te.copy()
+    df_future["main_studio"] = "A Studio That Does Not Exist Yet"
+    df_future["source"] = "BRAND_NEW_SOURCE_TYPE"
+    try:
+        p2 = pipe1.predict(df_future)
+        a(f"- Predicting on rows whose studio **and** source never appeared in "
+          f"training succeeds (mean prediction {p2.mean():.3f}). "
+          f"`handle_unknown='ignore'` absorbs them instead of raising. "
+          f"Without it, this call would fail — a failure that would only "
+          f"surface in production, never in cross-validation.")
+    except Exception as e:  # pragma: no cover
+        a(f"- **FAILED**: {type(e).__name__}: {e}")
+
+    # ------------------------------------------------------------ RQ2
+    a("\n## RQ2 — classification of \"acclaimed\" (`average_score` >= 75)\n")
+    dtr = df_tr[df_tr["acclaimed"].notna()].copy()
+    dte = df_te[df_te["acclaimed"].notna()].copy()
+    dtr["acclaimed"] = dtr["acclaimed"].astype(int)
+    dte["acclaimed"] = dte["acclaimed"].astype(int)
+    ytr, yte = dtr["acclaimed"].to_numpy(), dte["acclaimed"].to_numpy()
+    a(f"- Positive rate: train **{100 * ytr.mean():.1f}%**, test "
+      f"**{100 * yte.mean():.1f}%** — a substantial shift between periods.")
+    a(f"- Majority-class accuracy on test: "
+      f"**{100 * max(yte.mean(), 1 - yte.mean()):.1f}%** (the number that "
+      f"makes accuracy useless here)\n")
+
+    pipe2 = Pipeline([
+        ("prep", make_preprocessor()),
+        ("model", GradientBoostingClassifier(
+            n_estimators=200, learning_rate=0.05, max_depth=3,
+            random_state=SEED)),
+    ])
+    pipe2.fit(dtr[FEATURES], ytr)
+    # threshold chosen on the training fold, never on test
+    from sklearn.model_selection import train_test_split
+    Xa, Xb, ya, yb = train_test_split(
+        dtr[FEATURES], ytr, test_size=0.25,
+        random_state=SEED, stratify=ytr)
+    probe = Pipeline([("prep", make_preprocessor()),
+                      ("model", GradientBoostingClassifier(
+                          n_estimators=200, learning_rate=0.05, max_depth=3,
+                          random_state=SEED))]).fit(Xa, ya)
+    grid = np.linspace(0.05, 0.95, 91)
+    f1s = [f1_score(yb, (probe.predict_proba(Xb)[:, 1] >= t).astype(int),
+                    zero_division=0) for t in grid]
+    thr = float(grid[int(np.argmax(f1s))])
+    score = pipe2.predict_proba(dte[FEATURES])[:, 1]
+    predb = (score >= thr).astype(int)
+    a(f"- Threshold selected on a held-out slice of **train** only: "
+      f"**{thr:.2f}**\n")
+    a("| Metric | Value |")
+    a("|---|---:|")
+    a(f"| Accuracy | {np.mean(predb == yte):.4f} |")
+    a(f"| Precision | {precision_score(yte, predb, zero_division=0):.4f} |")
+    a(f"| Recall | {recall_score(yte, predb, zero_division=0):.4f} |")
+    a(f"| F1 | {f1_score(yte, predb, zero_division=0):.4f} |")
+    a(f"| ROC-AUC | {roc_auc_score(yte, score):.4f} |")
+    a(f"| PR-AUC | {average_precision_score(yte, score):.4f} |")
+    a(f"| PR-AUC of a no-skill classifier | {yte.mean():.4f} |")
+    joblib.dump(pipe2, MODELS / "pipeline_rq2.joblib")
+
+    (REPORTS / "pipeline_report.md").write_text("\n".join(L) + "\n")
+    print(f"RQ1 pipeline test R2 = {r2:.4f} ({n_feat:,} encoded features)")
+    print(f"RQ2 pipeline: PR-AUC = {average_precision_score(yte, score):.4f}, "
+          f"ROC-AUC = {roc_auc_score(yte, score):.4f}")
+    print("saved models/pipeline_rq1.joblib, models/pipeline_rq2.joblib")
+    print("wrote reports/pipeline_report.md")
+
+
+if __name__ == "__main__":
+    main()

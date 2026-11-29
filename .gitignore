@@ -1,0 +1,19 @@
+# virtualenvs and package caches
+.venv/
+.uvcache/
+.uvpython/
+__pycache__/
+*.pyc
+
+# large regenerable artefacts
+data/raw_anime.json
+data/raw_manga.json
+models/minilm/
+models/mpnet/
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Course materials are local-only at the project owner's request.
+/group project requirements/

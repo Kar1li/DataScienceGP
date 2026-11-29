@@ -1,0 +1,17 @@
+# ELEC3544 group project -- tested on Python 3.12.14, Linux (WSL2)
+numpy==2.5.3
+pandas==3.0.6
+scipy==1.18.1
+scikit-learn==1.9.1
+matplotlib==3.11.2
+joblib==1.6.0
+
+# RQ3 sentence encoders (CPU via ONNX; GPU via torch)
+onnxruntime==1.32.0
+tokenizers==0.23.3
+torch==2.15.0
+transformers==5.23.0
+
+# report/slide generation
+pypdf==7.1.0
+pymupdf==2.1
